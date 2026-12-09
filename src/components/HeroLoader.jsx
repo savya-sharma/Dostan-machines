@@ -25,10 +25,17 @@ function formatPct(value) {
 // Counting starts at 00 only once the counter itself appears in the
 // entrance, so it's always seen from 0 — frames that loaded before then
 // are caught up by the count instead of being skipped over.
+//
+// The count runs in stages: it pauses briefly at each of COUNT_STOPS before
+// carrying on (0 → 45, hold, → 85, hold, → 100). A stop is only reached
+// once real progress gets there, so the pauses add a beat, never a fake
+// number.
 const COUNT_DURATION = 0.5;
 // A big catch-up (say 0 → 100 when the frames are already cached) is
 // stretched to up to this long, so it still reads as counting, not a jump.
 const COUNT_FULL_RANGE_DURATION = 1.2;
+const COUNT_STOPS = [45, 85, 100];
+const COUNT_PAUSE = 0.5;
 
 // Exit strips: same curve and wave spread as the page transition's reveal;
 // the red layer trails the ink one by EXIT_RED_LAG seconds.
@@ -50,6 +57,9 @@ export default function HeroLoader({ loaded, total, ready, error, failed, onRetr
   const stripsRef = useRef(null);
   const displayValueRef = useRef({ value: 0 });
   const countTweenRef = useRef(null);
+  // Real progress (0–100) and the staged count's "carry on" hook.
+  const targetRef = useRef(0);
+  const advanceCountRef = useRef(null);
   const reachedFullRef = useRef(false);
   const readyRef = useRef(ready);
   const hasExitedRef = useRef(false);
@@ -173,25 +183,62 @@ export default function HeroLoader({ loaded, total, ready, error, failed, onRetr
     if (readyRef.current) finalizeExit();
   }
 
-  // Once the counter is showing, count from the shown value towards the
-  // real progress whenever it changes.
+  // Latest real progress, for the staged count below.
+  useEffect(() => {
+    targetRef.current = target;
+    advanceCountRef.current?.();
+  }, [target]);
+
+  // Once the counter is showing: count towards the real progress, but never
+  // past the next stop; on reaching a stop, hold for COUNT_PAUSE, then move
+  // on to the next one.
   useEffect(() => {
     if (!counting) return;
-    const from = displayValueRef.current.value;
-    const to = target;
-    countTweenRef.current?.kill();
-    countTweenRef.current = gsap.to(displayValueRef.current, {
-      value: to,
-      // Reduced motion: no count-up, the number just changes.
-      duration: prefersReducedMotion()
-        ? 0
-        : Math.max(COUNT_DURATION, ((to - from) / 100) * COUNT_FULL_RANGE_DURATION),
-      ease: "power2.out",
-      onUpdate: () => render(displayValueRef.current.value),
-      onComplete: onCountSettled,
-    });
+    const reduced = prefersReducedMotion();
+    let stop = 0;
+    let hold = null;
+
+    function arrived() {
+      if (displayValueRef.current.value < COUNT_STOPS[stop]) return; // wait for real progress
+      if (stop === COUNT_STOPS.length - 1) {
+        onCountSettled();
+        return;
+      }
+      hold = gsap.delayedCall(reduced ? 0 : COUNT_PAUSE, () => {
+        hold = null;
+        stop += 1;
+        advance();
+      });
+    }
+
+    function advance() {
+      if (hold) return; // pausing at a stop
+      const from = displayValueRef.current.value;
+      const to = Math.min(targetRef.current, COUNT_STOPS[stop]);
+      if (to <= from) {
+        arrived();
+        return;
+      }
+      countTweenRef.current?.kill();
+      countTweenRef.current = gsap.to(displayValueRef.current, {
+        value: to,
+        // Reduced motion: no count-up, the number just changes.
+        duration: reduced ? 0 : Math.max(COUNT_DURATION, ((to - from) / 100) * COUNT_FULL_RANGE_DURATION),
+        ease: "power2.out",
+        onUpdate: () => render(displayValueRef.current.value),
+        onComplete: arrived,
+      });
+    }
+
+    advanceCountRef.current = advance;
+    advance();
+    return () => {
+      advanceCountRef.current = null;
+      hold?.kill();
+      countTweenRef.current?.kill();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target, counting]);
+  }, [counting]);
 
   // Leave once the hero is ready and the counter has shown 100.
   useEffect(() => {
